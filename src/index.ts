@@ -49,9 +49,10 @@ export type SandboxResources = { requests: ResourceList; limits: ResourceList };
 // pod that exceeds it, so the limit is what one sandbox may take of its node's disk.
 export const DEFAULT_RESOURCES: SandboxResources = {
   requests: { cpu: '250m', memory: '1Gi', 'ephemeral-storage': '4Gi' },
-  limits: { cpu: '2', memory: '4Gi', 'ephemeral-storage': '40Gi' },
+  limits: { cpu: '2', memory: '5Gi', 'ephemeral-storage': '40Gi' },
 };
 export const DEFAULT_DISK = '20Gi';
+export const DEFAULT_MEMORY_RESERVE = '1Gi';
 export type GkeSandboxOptions = {
   namespace: string;
   image: string;
@@ -72,8 +73,13 @@ export type GkeSandboxOptions = {
    * A sandbox that reaches its memory limit is killed whole. By default each sandbox watches its
    * own memory and ends its largest processes first. `protect` lists command-line fragments of
    * processes it must never end, such as a service started by `boot`. Pass `false` to turn it off.
+   *
+   * `reserve` is the part of the memory limit the watchdog leaves to gVisor, which keeps every
+   * file of the sandbox's disk in memory the sandbox cannot see. The programs in a sandbox get
+   * the memory limit less the reserve: 4 GiB by default, of a 5 GiB limit. `DEFAULT_MEMORY_RESERVE`
+   * unless given; it must be below the memory limit.
    */
-  memoryWatchdog?: false | { protect?: string[] };
+  memoryWatchdog?: false | { protect?: string[]; reserve?: string };
   /**
    * Starts a service once the filesystem is ready: as a sandbox's first pod starts, as a woken pod
    * starts, and when a warm pool hands out a sandbox, whose pod started before its labels were
@@ -167,10 +173,10 @@ const QUANTITY_UNITS: Record<string, number> = {
   G: 1e9,
   T: 1e12,
 };
-// gVisor takes a size in bytes, not a Kubernetes quantity.
+// gVisor and the memory watchdog take a size in bytes, not a Kubernetes quantity.
 const quantityBytes = (quantity: string) => {
   const [, amount, unit] = /^(\d+(?:\.\d+)?)(Ki|Mi|Gi|Ti|k|M|G|T)?$/.exec(quantity) ?? [];
-  if (!amount) throw new Error(`Unsupported disk size: ${quantity}`);
+  if (!amount) throw new Error(`Unsupported size: ${quantity}`);
   return Math.floor(Number(amount) * (unit ? QUANTITY_UNITS[unit]! : 1));
 };
 // Written by a sandbox's first pod as it starts. A woken pod without it was not restored from its
@@ -202,7 +208,7 @@ const podCommand = (
   sandboxId: string,
   first: boolean,
   boot: { shell: string; args: string[] } | null,
-  watchdog: { protect: string[] } | null,
+  watchdog: { reserveBytes: number; protect: string[] } | null,
   commandServer: boolean,
 ) => [
   'sh',
@@ -218,7 +224,7 @@ const podCommand = (
     // Its own shell, so that its $$ is the watchdog and not the pod's first process.
     watchdog
       ? // Kubernetes reads `$$` in a command as an escaped `$`, so the script's own are doubled.
-        `"$(command -v bash || echo sh)" -c ${quote(MEMORY_WATCHDOG.replaceAll('$$', () => '$$$$'))} gke-sandboxes-memory-watchdog ${watchdog.protect.map(quote).join(' ')} </dev/null &\n`
+        `"$(command -v bash || echo sh)" -c ${quote(MEMORY_WATCHDOG.replaceAll('$$', () => '$$$$'))} gke-sandboxes-memory-watchdog ${watchdog.reserveBytes} ${watchdog.protect.map(quote).join(' ')} </dev/null &\n`
       : ''
   }${boot ? bootScript(boot.shell) : ''}${POD_LOOP}`,
   sandboxId,
@@ -401,6 +407,7 @@ export class GkeSandboxes {
   private readonly manager: Labels;
   private readonly idleTimeoutMs: number;
   private readonly diskBytes: number;
+  private readonly memoryReserveBytes: number;
   private readonly configMaps: string;
   private commandServer: Promise<void> | undefined;
   // Pool pods this process is labelling as the sandboxes they were handed out as, and those it
@@ -431,6 +438,14 @@ export class GkeSandboxes {
     if (this.diskBytes >= quantityBytes(limit))
       throw new Error(
         `The disk (${disk}) must be below the ephemeral-storage limit (${limit}), which also covers /tmp and logs.`,
+      );
+    const watchdog = options.memoryWatchdog;
+    const reserve = (watchdog !== false && watchdog?.reserve) || DEFAULT_MEMORY_RESERVE;
+    const memory = (options.resources ?? DEFAULT_RESOURCES).limits.memory;
+    this.memoryReserveBytes = quantityBytes(reserve);
+    if (watchdog !== false && this.memoryReserveBytes >= quantityBytes(memory))
+      throw new Error(
+        `The memory watchdog's reserve (${reserve}) must be below the memory limit (${memory}).`,
       );
     if (
       !Object.keys(this.manager).length ||
@@ -1580,7 +1595,10 @@ export class GkeSandboxes {
               (boot && this.options.boot?.(sandbox.labels)) || null,
               this.options.memoryWatchdog === false
                 ? null
-                : { protect: this.options.memoryWatchdog?.protect ?? [] },
+                : {
+                    reserveBytes: this.memoryReserveBytes,
+                    protect: this.options.memoryWatchdog?.protect ?? [],
+                  },
               !!directCommands,
             ),
             // The pod's own annotations, so the pod template is the same for every pod.

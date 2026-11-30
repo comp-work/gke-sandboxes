@@ -3,10 +3,15 @@
 // each sandbox and ends its largest processes before that, so a runaway program costs a command
 // and not the sandbox. It is plain POSIX shell, so it runs in any image the sandbox can.
 //
-// Its arguments are command-line fragments of processes that must never be ended.
+// Its first argument is the reserve in bytes. The rest are command-line fragments of processes
+// that must never be ended.
 //
 // - gVisor reports the limit and the use in the older cgroup layout. Without those files, or with
 //   no limit, the script exits.
+// - gVisor keeps every file of the sandbox's disk in its own memory, about 3.6 KB a file once the
+//   file has been looked at. The pod is charged for it and the sandbox cannot see it: 1.4 million
+//   small files got a 4 GiB sandbox killed while it reported 13 MiB in use. The reserve is the
+//   part of the pod's limit left for that, and the script guards what remains as the limit.
 // - The threshold is an eighth of the limit below it, at least 256 MiB and at most a quarter of
 //   the limit.
 // - Every look costs CPU, about a millisecond in gVisor, so it looks only as often as it must. A
@@ -31,6 +36,8 @@ usage_file=/sys/fs/cgroup/memory/memory.usage_in_bytes
 [ -r "$limit_file" ] && [ -r "$usage_file" ] || exit 0
 read limit < "$limit_file"
 [ "$limit" -lt 1125899906842624 ] || exit 0
+limit=$((limit - $1))
+shift
 margin=$((limit / 8))
 [ "$margin" -ge 268435456 ] || margin=268435456
 [ "$margin" -le $((limit / 4)) ] || margin=$((limit / 4))

@@ -93,7 +93,8 @@ test('a caller-supplied image and ID work with the standalone snapshot and netwo
     // The memory watchdog starts in its own shell before the pod settles into its wait. Kubernetes
     // turns `$$` in a command into `$`, so the watchdog's own pid is written doubled.
     const [, , script] = (podSpec as { containers: [{ command: string[] }] }).containers[0].command;
-    expect(script).toContain('gke-sandboxes-memory-watchdog');
+    // Its first argument is the default reserve in bytes: the part of the limit left to gVisor.
+    expect(script).toContain(`gke-sandboxes-memory-watchdog ${2 ** 30} `);
     expect(script).toContain('[ "$pid" -ne $$$$ ]');
     expect(script).not.toMatch(/-ne \$\$ \]/);
     expect(podSpec).toMatchObject({
@@ -140,7 +141,45 @@ test('the disk must be a size in bytes below the ephemeral-storage limit', () =>
     });
   expect(build('1.5Gi', '2G')).not.toThrow();
   expect(build('20Gi', '20Gi')).toThrow('must be below the ephemeral-storage limit (20Gi)');
-  expect(build('20GB', '40Gi')).toThrow('Unsupported disk size: 20GB');
+  expect(build('20GB', '40Gi')).toThrow('Unsupported size: 20GB');
+});
+
+test('the memory watchdog reserve must be below the memory limit', () => {
+  const build = (reserve: string) => () =>
+    new GkeSandboxes(new KubernetesApi('https://example.invalid', async () => 'test'), {
+      namespace: 'sandboxes',
+      serviceAccount: 'sandbox',
+      image,
+      resources,
+      memoryWatchdog: { reserve },
+    });
+  expect(build('2Gi')).not.toThrow();
+  expect(build('8Gi')).toThrow('reserve (8Gi) must be below the memory limit (8Gi)');
+});
+
+// The script runs as it does in a sandbox, against files standing in for gVisor's.
+test('the memory watchdog guards the limit less its reserve', async () => {
+  const { MEMORY_WATCHDOG } = await import('./memory-watchdog.ts');
+  const dir = (await Bun.$`mktemp -d`.text()).trim();
+  await Bun.write(`${dir}/limit`, `${4 * 2 ** 30}\n`);
+  // 3 GiB in use: under a 4 GiB limit's threshold, over the threshold of the 3 GiB left by a
+  // 1 GiB reserve.
+  await Bun.write(`${dir}/usage`, `${3 * 2 ** 30}\n`);
+  const script = MEMORY_WATCHDOG.replace(
+    '/sys/fs/cgroup/memory/memory.limit_in_bytes',
+    `${dir}/limit`,
+  ).replace('/sys/fs/cgroup/memory/memory.usage_in_bytes', `${dir}/usage`);
+  const run = async (reserve: number) => {
+    const watchdog = Bun.spawn(
+      ['bash', '-c', script, 'gke-sandboxes-memory-watchdog', `${reserve}`],
+      { stdout: 'pipe', stderr: 'ignore' },
+    );
+    await Bun.sleep(1500);
+    watchdog.kill();
+    return new Response(watchdog.stdout).text();
+  };
+  expect(await run(0)).toBe('');
+  expect(await run(2 ** 30)).toContain(`"limit_bytes":${3 * 2 ** 30}`);
 });
 
 test('exec returns output and the exit code when GKE sends status and leaves the socket open', async () => {

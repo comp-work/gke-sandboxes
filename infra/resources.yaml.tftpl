@@ -116,7 +116,7 @@ rules:
     verbs: [get, list, watch, delete, deletecollection]
   - apiGroups: [podsnapshot.gke.io]
     resources: [podsnapshotmanualtriggers]
-    verbs: [get, watch, create, delete, deletecollection]
+    verbs: [get, list, watch, create, delete, deletecollection]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

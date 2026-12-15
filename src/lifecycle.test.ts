@@ -999,6 +999,27 @@ test('a snapshot that GKE could not take leaves the sandbox running', async () =
   expect(await stateOf(sandboxes)).toBe('started');
 });
 
+test('a sweep drops snapshot triggers that no snapshot still waits on', async () => {
+  const { sandboxes, kinds, pod } = cluster({ drainStatus: 0, restores: true });
+  await sandboxes.acquire(ID, signal);
+  // Left by a process that died mid-snapshot, and one a snapshot running elsewhere still owns.
+  const trigger = (name: string, createdMs: number): Resource => ({
+    metadata: {
+      name,
+      uid: name,
+      resourceVersion: '1',
+      creationTimestamp: new Date(createdMs).toISOString(),
+      labels: { ...pod(ID).metadata.labels },
+      annotations: {},
+    },
+    status: { conditions: [{ type: 'Triggered', status: 'True', reason: 'Processing' }] },
+  });
+  kinds.podsnapshotmanualtriggers!.set('stale', trigger('stale', Date.now() - 11 * 60_000));
+  kinds.podsnapshotmanualtriggers!.set('running', trigger('running', Date.now() - 60_000));
+  await sandboxes.sleepUnused();
+  expect([...kinds.podsnapshotmanualtriggers!.keys()]).toEqual(['running']);
+});
+
 const ID_FILE = '/var/tmp/.energy-sandbox-id';
 const POOL = 'getenergy.com/warm-pool';
 const isPodWrite = (method: string, path: string) =>

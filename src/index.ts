@@ -965,6 +965,7 @@ export class GkeSandboxes {
     const [sandboxes, leases] = await Promise.all([
       this.list({}),
       this.kubernetes.list(this.leases, `?labelSelector=${this.selector({})}`),
+      this.dropStaleTriggers(),
     ]);
     const renewed = new Map(
       listOf(LeaseSchema)
@@ -1733,6 +1734,23 @@ export class GkeSandboxes {
       });
       throw error;
     }
+  }
+
+  // A snapshot deletes its trigger when it ends, but a process that dies mid-snapshot leaves it.
+  // GKE takes one snapshot of a pod at a time, so a trigger left in progress blocks every later
+  // snapshot of that pod. No snapshot still waits on a trigger past twice its deadline.
+  private async dropStaleTriggers() {
+    const staleBefore = Date.now() - 2 * SNAPSHOT_SECONDS * 1000;
+    const { items } = listOf(z.object({ metadata: MetadataSchema })).parse(
+      await this.kubernetes.request('GET', `${this.triggers}?labelSelector=${this.selector({})}`),
+    );
+    await Promise.all(
+      items
+        .filter(({ metadata }) => Date.parse(metadata.creationTimestamp) < staleBefore)
+        .map(({ metadata }) =>
+          this.kubernetes.request('DELETE', `${this.triggers}/${metadata.name}`),
+        ),
+    );
   }
 
   // A pod restores from its newest snapshot; older ones only cost storage, unless they were kept.

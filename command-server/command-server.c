@@ -28,7 +28,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define TOKEN_VARIABLE "GKE_SANDBOXES_COMMAND_TOKEN"
+#define TOKEN_FILE_VARIABLE "GKE_SANDBOXES_COMMAND_TOKEN_FILE"
 #define PORT_VARIABLE "GKE_SANDBOXES_COMMAND_PORT"
 
 enum { STDIN_FRAME = 0, STDOUT_FRAME = 1, STDERR_FRAME = 2, EXIT_FRAME = 3, ACCEPTED_FRAME = 4 };
@@ -117,14 +117,34 @@ static int same_token(const unsigned char *given, size_t given_length, const cha
   return difference == 0;
 }
 
-static void serve(int client, const char *token) {
+// The pod's token, read for each connection from the file the pod mounts. A whole-pod snapshot
+// brings this process back in a new pod with a new token: read from the file, the new token is the
+// only one accepted, and the old pod's stops working. NULL when the file is missing or malformed.
+static char *token_file;
+static const char *current_token(void) {
+  static char token[2 * MAX_AUTH + 2];
+  int fd = open(token_file, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return NULL;
+  ssize_t length = 0, got;
+  while (length < (ssize_t)sizeof token - 1 &&
+         (got = read(fd, token + length, sizeof token - 1 - length)) > 0)
+    length += got;
+  close(fd);
+  while (length > 0 && (token[length - 1] == '\n' || token[length - 1] == '\r')) length--;
+  token[length] = 0;
+  return length >= 64 && length <= 2 * MAX_AUTH ? token : NULL;
+}
+
+static void serve(int client) {
   static unsigned char payload[MAX_PAYLOAD + 1];
   static unsigned char output[OUTPUT_CHUNK];
   uint32_t length;
 
   long long handshake = now_ms() + HANDSHAKE_MS;
-  size_t half = strlen(token) / 2;
   if (read_frame(client, payload, &length, MAX_AUTH, handshake) != AUTH_FRAME) return;
+  const char *token = current_token();
+  if (!token) return;
+  size_t half = strlen(token) / 2;
   if (!same_token(payload, length, token, half)) return;
   if (send_frame(client, ACCEPTED_FRAME, (const unsigned char *)token + half,
                  (uint32_t)(strlen(token) - half)) < 0)
@@ -245,15 +265,15 @@ static void reap(int signal_number) {
 }
 
 int main(void) {
-  const char *configured = getenv(TOKEN_VARIABLE);
+  const char *configured = getenv(TOKEN_FILE_VARIABLE);
   const char *port = getenv(PORT_VARIABLE);
-  if (!configured || strlen(configured) < 64 || strlen(configured) > 2 * MAX_AUTH || !port) {
-    dprintf(2, "%s (64 characters or more) and %s are required.\n", TOKEN_VARIABLE, PORT_VARIABLE);
+  if (configured) token_file = strdup(configured);
+  if (!token_file || !current_token() || !port) {
+    dprintf(2, "%s (a file holding 64 characters or more) and %s are required.\n",
+            TOKEN_FILE_VARIABLE, PORT_VARIABLE);
     return 2;
   }
-  char *token = strdup(configured);
-  // The commands it runs have no use for the token.
-  unsetenv(TOKEN_VARIABLE);
+  unsetenv(TOKEN_FILE_VARIABLE);
   unsetenv(PORT_VARIABLE);
 
   int listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -296,7 +316,7 @@ int main(void) {
       // The handler waits for its own command.
       signal(SIGCHLD, SIG_DFL);
       setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
-      serve(client, token);
+      serve(client);
       _exit(0);
     }
     close(client);

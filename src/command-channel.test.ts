@@ -20,21 +20,24 @@ const sh = (script: string) => ['sh', '-c', script];
 const run = (script: string, stdin = '', options = {}) =>
   directExec(address(), sh(script), new TextEncoder().encode(stdin), 30, options, true);
 
-// Starts a command server on a port nothing else holds.
-const serve = (token: string) => {
+// Starts a command server on a port nothing else holds, with its token in a file of its own.
+let servers = 0;
+const serve = async (token: string) => {
   const probe = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
   const free = probe.port;
   probe.stop(true);
+  const tokenFile = join(directory, `token-${servers++}`);
+  await writeFile(tokenFile, `${token}\n`);
   const process = Bun.spawn([join(directory, 'command-server')], {
     env: {
       PATH: Bun.env.PATH,
-      GKE_SANDBOXES_COMMAND_TOKEN: token,
+      GKE_SANDBOXES_COMMAND_TOKEN_FILE: tokenFile,
       GKE_SANDBOXES_COMMAND_PORT: String(free),
     },
     stdout: 'ignore',
     stderr: 'inherit',
   });
-  return { port: free, process };
+  return { port: free, process, tokenFile };
 };
 
 beforeAll(async () => {
@@ -49,7 +52,7 @@ beforeAll(async () => {
     SOURCE,
   ]);
   if (compiled.exitCode !== 0) throw new Error(compiled.stderr.toString());
-  ({ port, process: server } = serve(TOKEN));
+  ({ port, process: server } = await serve(TOKEN));
 });
 afterAll(async () => {
   server.kill();
@@ -140,6 +143,33 @@ test('refuses a caller without the token, and runs nothing for it', async () => 
   expect(attempt).rejects.toBeInstanceOf(CommandServerUnreachableError);
   await attempt.catch(() => undefined);
   expect(await Bun.file(marker).exists()).toBe(false);
+});
+
+test('takes the token its file holds now, and no longer the one it started with', async () => {
+  // A whole-pod snapshot brings the server back in a new pod, whose token file holds a new token.
+  const started = 'e'.repeat(64);
+  const renewed = 'f'.repeat(64);
+  const restored = await serve(started);
+  const as = (token: string) =>
+    directExec(
+      { host: '127.0.0.1', port: restored.port, token },
+      sh('echo ran'),
+      new Uint8Array(),
+      30,
+      {},
+      true,
+    );
+  try {
+    expect((await as(started)).output).toBe('ran\n');
+    await writeFile(restored.tokenFile, `${renewed}\n`);
+    expect((await as(renewed)).output).toBe('ran\n');
+    const refused = as(started);
+    expect(refused).rejects.toBeInstanceOf(CommandServerUnreachableError);
+    await refused.catch(() => undefined);
+  } finally {
+    restored.process.kill();
+    await restored.process.exited;
+  }
 });
 
 const frame = (type: number, payload: string | Uint8Array) => {
@@ -321,7 +351,7 @@ test('a sandbox started with direct commands is reached without the cluster', as
 });
 
 test('a handle whose pod is gone finds the pod the sandbox has now', async () => {
-  const first = serve('d'.repeat(64));
+  const first = await serve('d'.repeat(64));
   const { api, pods } = cluster((created) => ({
     ...created,
     'getenergy.com/command-port': String(first.port),

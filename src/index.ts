@@ -192,9 +192,10 @@ const RESTORE_CHECK_MS = 100;
 
 // Model commands leave orphans behind; the pod's first process reaps them.
 const POD_LOOP = 'trap "exit 0" TERM; while :; do sleep 3600 & wait $!; done';
-const bootScript = (shell: string) => `(
+// Waits until the pod holds the sandbox `id` names, then starts the service.
+const bootScript = (shell: string, id = '"$0"') => `(
   attempt=0
-  until [ "$(cat ${SANDBOX_ID_FILE} 2>/dev/null)" = "$0" ]; do
+  until [ "$(cat ${SANDBOX_ID_FILE} 2>/dev/null)" = ${id} ]; do
     [ "$attempt" -lt 600 ] || exit 0
     sleep 0.05
     attempt=$((attempt + 1))
@@ -202,23 +203,47 @@ const bootScript = (shell: string) => `(
   ${shell}
 ) </dev/null >${BOOT_LOG} 2>&1 &
 `;
+// What differs between pods reaches the pod's command through these, not its arguments.
+const SANDBOX_ID_VARIABLE = 'GKE_SANDBOXES_SANDBOX_ID';
+// Set only in a sandbox's first pod. A woken pod that GKE could not restore starts empty and must
+// stay without the file, so that it is found out.
+const FIRST_POD_VARIABLE = 'GKE_SANDBOXES_FIRST_POD';
+const BOOT_VARIABLE = 'GKE_SANDBOXES_BOOT';
+const BOOT_ARGS_VARIABLE = 'GKE_SANDBOXES_BOOT_ARGS';
+// Kubernetes reads `$$` in an environment value as an escaped `$`, and `$(NAME)` as another
+// variable, so a value given to it is escaped whole.
+const literal = (value: string) => value.replaceAll('$', () => '$$');
+// Read into the pod command's own variables and taken out of the environment, so that the programs
+// the sandbox starts do not inherit them.
+const FROM_ENVIRONMENT = `gke_sandboxes_id=$${SANDBOX_ID_VARIABLE} gke_sandboxes_first=$${FIRST_POD_VARIABLE}
+gke_sandboxes_boot=$${BOOT_VARIABLE} gke_sandboxes_boot_args=$${BOOT_ARGS_VARIABLE}
+unset ${SANDBOX_ID_VARIABLE} ${FIRST_POD_VARIABLE} ${BOOT_VARIABLE} ${BOOT_ARGS_VARIABLE}
+`;
+// The boot service. Its arguments arrive as one shell-quoted list, so that an environment variable
+// can carry them.
+const BOOT_FROM_ENVIRONMENT = `eval "set -- $gke_sandboxes_boot_args"
+  eval "$gke_sandboxes_boot"`;
 // A sandbox's first pod records whose it is before anything else can happen to it: a dispatch
 // that created the pod may be aborted before it could run a command in it.
+//
+// The command is the same for every pod of a client: a whole-pod snapshot is restored only into a
+// container whose arguments match those it was taken from, and a sandbox can wake in a pod unlike
+// the one it slept in: one built for a warm pool before its sandbox was known, or, for a fork,
+// another sandbox's. What differs between pods, the sandbox and its boot service, comes from the
+// environment, which may differ. Only a freshly started command reads it: a restored one already
+// ran.
 const podCommand = (
-  sandboxId: string,
-  first: boolean,
-  boot: { shell: string; args: string[] } | null,
   watchdog: { reserveBytes: number; protect: string[] } | null,
   commandServer: boolean,
 ) => [
   'sh',
   '-c',
-  `${first ? `printf %s "$0" > ${SANDBOX_ID_FILE} || exit 1\n` : ''}${
-    // Restarted if it ever ends: without it the sandbox takes no commands. The programs the
-    // sandbox starts do not inherit the token, though anything in the sandbox can still find it:
-    // it lets a caller into this sandbox only.
+  `${FROM_ENVIRONMENT}[ -z "$gke_sandboxes_first" ] || printf %s "$gke_sandboxes_id" > ${SANDBOX_ID_FILE} || exit 1\n${
+    // Restarted if it ever ends: without it the sandbox takes no commands. It reads the pod's token
+    // from a file for each connection, which anything in the sandbox can also read: it lets a
+    // caller into this sandbox only.
     commandServer
-      ? `(while :; do "${COMMAND_SERVER_MOUNT}/command-server-$(uname -m)"; sleep 1; done) </dev/null &\nunset GKE_SANDBOXES_COMMAND_TOKEN GKE_SANDBOXES_COMMAND_PORT\n`
+      ? `(while :; do "${COMMAND_SERVER_MOUNT}/command-server-$(uname -m)"; sleep 1; done) </dev/null &\nunset GKE_SANDBOXES_COMMAND_TOKEN_FILE GKE_SANDBOXES_COMMAND_PORT\n`
       : ''
   }${
     // Its own shell, so that its $$ is the watchdog and not the pod's first process.
@@ -226,9 +251,7 @@ const podCommand = (
       ? // Kubernetes reads `$$` in a command as an escaped `$`, so the script's own are doubled.
         `"$(command -v bash || echo sh)" -c ${quote(MEMORY_WATCHDOG.replaceAll('$$', () => '$$$$'))} gke-sandboxes-memory-watchdog ${watchdog.reserveBytes} ${watchdog.protect.map(quote).join(' ')} </dev/null &\n`
       : ''
-  }${boot ? bootScript(boot.shell) : ''}${POD_LOOP}`,
-  sandboxId,
-  ...(boot ? boot.args : []),
+  }[ -z "$gke_sandboxes_boot" ] || ${bootScript(BOOT_FROM_ENVIRONMENT, '"$gke_sandboxes_id"')}${POD_LOOP}`,
 ];
 // The command arrives on stdin so its size never meets a URL limit, and runs with stdin closed.
 // Closing the connection does not stop the command, so a timer in the sandbox does: when the time
@@ -1530,6 +1553,7 @@ export class GkeSandboxes {
     { boot, forkedFrom }: { boot: boolean; forkedFrom?: string },
   ) {
     const { directCommands, capabilities } = this.options;
+    const bootService = (boot && this.options.boot?.(sandbox.labels)) || null;
     return {
       apiVersion: 'v1',
       kind: 'Pod',
@@ -1583,6 +1607,20 @@ export class GkeSandboxes {
                   name: 'command-server',
                   configMap: { name: COMMAND_SERVER_CONFIG, defaultMode: 0o555 },
                 },
+                // The pod's own token as a file, which the command server reads for each connection:
+                // a whole-pod snapshot brings the server back in a new pod with a new token.
+                {
+                  name: 'command-token',
+                  downwardAPI: {
+                    defaultMode: 0o444,
+                    items: [
+                      {
+                        path: 'token',
+                        fieldRef: { fieldPath: `metadata.annotations['${COMMAND_TOKEN_ANNOTATION}']` },
+                      },
+                    ],
+                  },
+                },
               ]
             : []),
         ],
@@ -1591,9 +1629,6 @@ export class GkeSandboxes {
             name: 'sandbox',
             image: this.options.image,
             command: podCommand(
-              sandbox.name,
-              !snapshot,
-              (boot && this.options.boot?.(sandbox.labels)) || null,
               this.options.memoryWatchdog === false
                 ? null
                 : {
@@ -1602,18 +1637,31 @@ export class GkeSandboxes {
                   },
               !!directCommands,
             ),
-            // The pod's own annotations, so the pod template is the same for every pod.
-            ...(directCommands
-              ? {
-                  env: [
-                    ['GKE_SANDBOXES_COMMAND_TOKEN', COMMAND_TOKEN_ANNOTATION],
-                    ['GKE_SANDBOXES_COMMAND_PORT', COMMAND_PORT_ANNOTATION],
-                  ].map(([name, annotation]) => ({
-                    name,
-                    valueFrom: { fieldRef: { fieldPath: `metadata.annotations['${annotation}']` } },
-                  })),
-                }
-              : {}),
+            env: [
+              { name: SANDBOX_ID_VARIABLE, value: literal(sandbox.name) },
+              ...(snapshot ? [] : [{ name: FIRST_POD_VARIABLE, value: '1' }]),
+              ...(bootService
+                ? [
+                    { name: BOOT_VARIABLE, value: literal(bootService.shell) },
+                    { name: BOOT_ARGS_VARIABLE, value: literal(bootService.args.map(quote).join(' ')) },
+                  ]
+                : []),
+              // The pod's own annotation, so the pod template is the same for every pod.
+              ...(directCommands
+                ? [
+                    {
+                      name: 'GKE_SANDBOXES_COMMAND_TOKEN_FILE',
+                      value: `${COMMAND_SERVER_MOUNT}/command-token`,
+                    },
+                    {
+                      name: 'GKE_SANDBOXES_COMMAND_PORT',
+                      valueFrom: {
+                        fieldRef: { fieldPath: `metadata.annotations['${COMMAND_PORT_ANNOTATION}']` },
+                      },
+                    },
+                  ]
+                : []),
+            ],
             volumeMounts: [
               { name: 'scratch', mountPath: '/tmp' },
               ...(this.options.runtime
@@ -1626,7 +1674,19 @@ export class GkeSandboxes {
                   ]
                 : []),
               ...(directCommands
-                ? [{ name: 'command-server', mountPath: COMMAND_SERVER_MOUNT, readOnly: true }]
+                ? // One file each, not the directory: a ConfigMap directory holds a dated folder that
+                  // differs in every pod, which a whole-pod snapshot cannot be restored into.
+                  Object.keys(COMMAND_SERVER.binaries).map((machine) => ({
+                    name: 'command-server',
+                    mountPath: `${COMMAND_SERVER_MOUNT}/command-server-${machine}`,
+                    subPath: `command-server-${machine}`,
+                    readOnly: true,
+                  })).concat({
+                    name: 'command-token',
+                    mountPath: `${COMMAND_SERVER_MOUNT}/command-token`,
+                    subPath: 'token',
+                    readOnly: true,
+                  })
                 : []),
             ],
             resources: this.options.resources ?? DEFAULT_RESOURCES,

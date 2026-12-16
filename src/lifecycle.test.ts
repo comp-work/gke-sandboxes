@@ -69,6 +69,9 @@ const cluster = (
   const files = new Map<string, Set<string>>();
   // What each pod was created with.
   const specs = new Map<string, unknown>();
+  // The command of the pod each snapshot was taken from. GKE restores a whole-pod snapshot only
+  // into a container whose arguments match it, so a woken pod's must too.
+  const checkpointed = new Map<string, string[]>();
   let version = 0;
   const announce = (kind: string, type: 'ADDED' | 'MODIFIED' | 'DELETED', resource: Resource) => {
     for (const watch of watches.keys())
@@ -170,7 +173,7 @@ const cluster = (
       metadata: Partial<Resource['metadata']> & { name: string };
       spec?: {
         targetPod: string;
-        containers?: { command: string[] }[];
+        containers?: { command: string[]; env?: { name: string; value?: string }[] }[];
         renewTime?: string;
         holderIdentity?: string;
         acquireTime?: string;
@@ -238,6 +241,13 @@ const cluster = (
       return resource;
     }
     if (resources.has(input.metadata.name)) throw new KubernetesApiError(409, 'Already exists');
+    if (kind === 'pods' && options.restores) {
+      const restoring = input.metadata.annotations?.['podsnapshot.gke.io/ps-name'];
+      const taken = restoring === undefined ? undefined : checkpointed.get(restoring);
+      // GKE fails such a pod as its container starts; here its creation fails, as plainly.
+      if (taken && JSON.stringify(taken) !== JSON.stringify(input.spec!.containers![0]!.command))
+        throw new KubernetesApiError(422, '"Args" does not match across checkpoint restore');
+    }
     const resource: Resource = {
       metadata: {
         ...input.metadata,
@@ -258,9 +268,18 @@ const cluster = (
       specs.set(resource.metadata.name, input.spec);
       resource.status = slow ? { phase: 'Pending' } : running();
       const snapshot = resource.metadata.annotations['podsnapshot.gke.io/ps-name'];
-      // A sandbox's first pod writes its identity file as it starts.
-      const [, , script, sandboxId] = input.spec!.containers![0]!.command;
-      const written = /^printf %s "\$0" > (\S+) \|\| exit 1$/m.exec(script!);
+      // A sandbox's first pod writes its identity file as it starts, with the id its environment
+      // names. A woken pod is not told it is first.
+      const [, , script] = input.spec!.containers![0]!.command;
+      const env = Object.fromEntries(
+        (input.spec!.containers![0]!.env ?? []).map(({ name, value }) => [name, value]),
+      );
+      const sandboxId = env.GKE_SANDBOXES_SANDBOX_ID;
+      const written = env.GKE_SANDBOXES_FIRST_POD
+        ? /^\[ -z "\$gke_sandboxes_first" \] \|\| printf %s "\$gke_sandboxes_id" > (\S+) \|\| exit 1$/m.exec(
+            script!,
+          )
+        : null;
       files.set(
         resource.metadata.name,
         new Set(
@@ -283,6 +302,8 @@ const cluster = (
         },
       });
       files.set(snapshot, new Set(files.get(input.spec!.targetPod)));
+      const target = specs.get(input.spec!.targetPod) as { containers: { command: string[] }[] };
+      checkpointed.set(snapshot, target.containers[0]!.command);
       if (!slow) {
         kinds.podsnapshots!.get(snapshot)!.status = stored(snapshot);
         resource.status = { snapshotCreated: { name: snapshot } };

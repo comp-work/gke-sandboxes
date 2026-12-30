@@ -8,8 +8,7 @@ import {
   type RestoreAdmission,
 } from './index.ts';
 
-// The sleep, wake and recovery rules, against a stand-in for the Kubernetes API. Ported from the
-// tests of Energy's dispatcher, which this library was extracted from.
+// The sleep, wake and recovery rules, against a stand-in for the Kubernetes API.
 
 type Resource = {
   metadata: {

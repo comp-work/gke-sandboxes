@@ -5,6 +5,7 @@ import {
   KubernetesApiError,
   sandboxState,
   type GkeSandboxOptions,
+  type RestoreAdmission,
 } from './index.ts';
 
 // The sleep, wake and recovery rules, against a stand-in for the Kubernetes API. Ported from the
@@ -199,6 +200,8 @@ const cluster = (
               values: resource.metadata as unknown as Record<string, string>,
               field: 'resourceVersion',
             };
+          if (path === '/metadata/uid')
+            return { values: { uid: resource.metadata.uid } as Record<string, string>, field: 'uid' };
           const [, , group, field] = path.split('/');
           const values = resource.metadata[group as 'labels' | 'annotations'];
           return { values, field: field!.replaceAll('~1', '/').replaceAll('~0', '~') };
@@ -750,6 +753,190 @@ test('a caller outlasts a sleep that was abandoned', async () => {
   expect(await stateOf(sandboxes)).toBe('started');
 });
 
+// A snapshot as GKE reports it while it writes the files. The pod answers nothing until then.
+const writing = {
+  conditions: [
+    { type: 'Checkpoint', status: 'True' },
+    { type: 'StorageReplicated', status: 'False' },
+    { type: 'Ready', status: 'False' },
+  ],
+};
+
+// A sandbox whose snapshot has outlasted every mark: it began six and a half minutes ago.
+const slowSnapshot = async (mark: string) => {
+  const fake = cluster({ drainStatus: 0, restores: true });
+  await fake.sandboxes.acquire(ID, signal);
+  const { metadata } = fake.pod(ID);
+  metadata.annotations['getenergy.com/sleeping-ms'] = mark;
+  await fake.request('POST', '/apis/podsnapshot.gke.io/v1/namespaces/sandboxes/podsnapshots', {
+    metadata: { name: 'large', labels: { ...metadata.labels } },
+  });
+  const snapshot = fake.kinds.podsnapshots!.get('large')!;
+  snapshot.metadata.creationTimestamp = new Date(Date.now() - 6.5 * 60_000).toISOString();
+  fake.change(snapshot, writing);
+  return { ...fake, podName: metadata.name, snapshot };
+};
+
+for (const [ended, mark] of [
+  ['expired', () => String(Date.now() - 7 * 60_000)],
+  ['was cleared', () => '0'],
+] as const) {
+  test(`a caller waits for a snapshot whose mark ${ended} until GKE has stored it`, async () => {
+    const { sandboxes, pod, change, watching, podName, snapshot } = await slowSnapshot(mark());
+    expect(await stateOf(sandboxes)).toBe('stopped');
+    let acquired = false;
+    const acquiring = sandboxes.acquire(ID, signal).then(() => {
+      acquired = true;
+    });
+    await Promise.race([watching(1), acquiring]);
+    await Bun.sleep(50);
+    expect(acquired).toBe(false);
+    change(snapshot, stored('large'));
+    await acquiring;
+    expect(pod(ID).metadata.name).toBe(podName);
+    expect(await stateOf(sandboxes)).toBe('started');
+  });
+
+  test(`the sweep skips a sandbox whose mark ${ended} while GKE writes its snapshot`, async () => {
+    const { sandboxes, kinds, pod, sleep, podName } = await slowSnapshot(mark());
+    await sleep(ID);
+    expect(pod(ID)?.metadata.name).toBe(podName);
+    expect(kinds.podsnapshots!.size).toBe(1);
+    expect(await stateOf(sandboxes)).toBe('stopped');
+  });
+}
+
+test('a snapshot that GKE never finishes does not hold its sandbox forever', async () => {
+  const { sandboxes, pod, podName, snapshot } = await slowSnapshot('0');
+  snapshot.metadata.creationTimestamp = new Date(Date.now() - 17 * 60_000).toISOString();
+  await sandboxes.acquire(ID, signal);
+  expect(pod(ID).metadata.name).toBe(podName);
+});
+
+test('a sleep does not delete a pod that a caller took over', async () => {
+  const { sandboxes, kinds, pod, change, watching, slowly, age } = cluster({
+    drainStatus: 0,
+    restores: true,
+  });
+  await sandboxes.acquire(ID, signal);
+  const { metadata } = pod(ID);
+  slowly();
+  age(ID);
+  const sleeping = sandboxes.sleepUnused();
+  await watching(1);
+  // The snapshot outlasts the sleep's mark, and a caller acquires the pod before the process that
+  // began the sleep sees that the snapshot is stored.
+  metadata.annotations['getenergy.com/sleeping-ms'] = '0';
+  metadata.annotations['getenergy.com/acquired-ms'] = String(Date.now());
+  const [snapshot] = [...kinds.podsnapshots!.values()];
+  change(snapshot!, stored(snapshot!.metadata.name));
+  change([...kinds.podsnapshotmanualtriggers!.values()][0]!, {
+    snapshotCreated: { name: snapshot!.metadata.name },
+  });
+  await sleeping;
+  expect(pod(ID)?.metadata.name).toBe(metadata.name);
+});
+
+const GATE = 'example.com/restore';
+const admitting = (extra: Partial<RestoreAdmission> = {}): RestoreAdmission => ({
+  gate: GATE,
+  annotations: async (snapshot) => ({ 'example.com/restoring': snapshot }),
+  wait: async () => undefined,
+  withSnapshot: (_, write) => write(),
+  ...extra,
+});
+
+test('restore admission holds back a waking pod until it is let in, and never a new one', async () => {
+  const { backend, kinds, pod, specOf, sleep, slowly, change } = cluster({
+    drainStatus: 0,
+    restores: true,
+  });
+  const admitted = Promise.withResolvers<void>();
+  const waited: { name: string; uid: string }[] = [];
+  const sandboxes = backend(undefined, {
+    restoreAdmission: admitting({
+      wait: ({ name, uid }) => {
+        waited.push({ name, uid });
+        return admitted.promise;
+      },
+    }),
+  });
+  await sandboxes.acquire(ID, signal);
+  expect(specOf(ID)).not.toHaveProperty('schedulingGates');
+  expect(pod(ID).metadata.labels).not.toHaveProperty(GATE);
+
+  await sleep(ID);
+  const [snapshot] = [...kinds.podsnapshots!.keys()];
+  slowly();
+  let woken = false;
+  const waking = sandboxes.acquire(ID, signal).then(() => {
+    woken = true;
+  });
+  while (!waited.length) await Bun.sleep(1);
+  const { metadata } = pod(ID);
+  expect(waited).toEqual([{ name: metadata.name, uid: metadata.uid }].map(expect.objectContaining));
+  expect(specOf(ID)).toMatchObject({ schedulingGates: [{ name: GATE }] });
+  expect(metadata.labels[GATE]).toBe('restoring');
+  expect(metadata.annotations['example.com/restoring']).toBe(snapshot!);
+
+  change(pod(ID), running());
+  await Bun.sleep(20);
+  expect(woken).toBe(false);
+  admitted.resolve();
+  await waking;
+  // The reservation ends with the check of the restored files.
+  expect(pod(ID).metadata.annotations['getenergy.com/restore-verified']).toBe('true');
+  expect(pod(ID).metadata.labels).not.toHaveProperty(GATE);
+});
+
+test('a second check of a restored pod leaves a later reservation alone', async () => {
+  const { backend, exec, pod, sleep } = cluster({ drainStatus: 0, restores: true });
+  let checks = 0;
+  const sandboxes = backend(
+    {
+      exec: async (...call) => {
+        const result = await exec(...call);
+        if (new TextDecoder().decode(call[2]).startsWith('found=') && ++checks === 1) {
+          // Another caller verified the pod first, and a snapshot has reserved its place since.
+          const { labels, annotations } = pod(ID).metadata;
+          annotations['getenergy.com/restore-verified'] = 'true';
+          labels[GATE] = 'writing';
+        }
+        return result;
+      },
+    },
+    { restoreAdmission: admitting() },
+  );
+  await sandboxes.acquire(ID, signal);
+  await sleep(ID);
+  await sandboxes.acquire(ID, signal);
+  expect(checks).toBe(1);
+  expect(pod(ID).metadata.labels[GATE]).toBe('writing');
+});
+
+test('restore admission decides when a snapshot is written', async () => {
+  const { backend, kinds, pod } = cluster({ drainStatus: 0, restores: true });
+  const admitted = Promise.withResolvers<void>();
+  const queued: string[] = [];
+  const sandboxes = backend(undefined, {
+    restoreAdmission: admitting({
+      withSnapshot: async ({ uid }, write) => {
+        queued.push(uid);
+        await admitted.promise;
+        return write();
+      },
+    }),
+  });
+  await sandboxes.acquire(ID, signal);
+  const checkpoint = sandboxes.checkpoint(ID);
+  while (!queued.length) await Bun.sleep(1);
+  expect(queued).toEqual([pod(ID).metadata.uid]);
+  expect(kinds.podsnapshots!.size).toBe(0);
+  admitted.resolve();
+  await checkpoint;
+  expect(kinds.podsnapshots!.size).toBe(1);
+});
+
 test('the sweep puts idle sandboxes to sleep together, not one after another', async () => {
   const { backend, exec, kinds, age } = cluster({
     drainStatus: 0,
@@ -1014,8 +1201,8 @@ test('a sweep drops snapshot triggers that no snapshot still waits on', async ()
     },
     status: { conditions: [{ type: 'Triggered', status: 'True', reason: 'Processing' }] },
   });
-  kinds.podsnapshotmanualtriggers!.set('stale', trigger('stale', Date.now() - 11 * 60_000));
-  kinds.podsnapshotmanualtriggers!.set('running', trigger('running', Date.now() - 60_000));
+  kinds.podsnapshotmanualtriggers!.set('stale', trigger('stale', Date.now() - 17 * 60_000));
+  kinds.podsnapshotmanualtriggers!.set('running', trigger('running', Date.now() - 14 * 60_000));
   await sandboxes.sleepUnused();
   expect([...kinds.podsnapshotmanualtriggers!.keys()]).toEqual(['running']);
 });

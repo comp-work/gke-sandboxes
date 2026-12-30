@@ -53,6 +53,25 @@ export const DEFAULT_RESOURCES: SandboxResources = {
 };
 export const DEFAULT_DISK = '20Gi';
 export const DEFAULT_MEMORY_RESERVE = '1Gi';
+export type RestoreAdmission = {
+  /**
+   * Names both the scheduling gate a restoring pod is created with and the label that reserves its
+   * place. The label is `restoring` until the restored files are verified, and then removed.
+   */
+  gate: string;
+  /** Annotations for a pod about to be restored from this snapshot, such as the snapshot's size. */
+  annotations: (snapshot: string, signal: AbortSignal) => Promise<Labels>;
+  /**
+   * Resolves once the pod's scheduling gate is removed, which is up to the implementation. The pod
+   * has its full time to start from then on.
+   */
+  wait: (pod: { name: string; uid: string }, signal: AbortSignal) => Promise<void>;
+  /** Calls `write` once the pod's snapshot may be written, and returns its result. */
+  withSnapshot: (
+    pod: { name: string; uid: string },
+    write: () => Promise<string>,
+  ) => Promise<string>;
+};
 export type GkeSandboxOptions = {
   namespace: string;
   image: string;
@@ -102,6 +121,11 @@ export type GkeSandboxOptions = {
    * its own random token. Sandboxes started without it are still reached through the API.
    */
   directCommands?: { port: number };
+  /**
+   * Decides when a sandbox may be restored from its snapshot and when a snapshot may be written,
+   * so that a burst of either cannot saturate a node.
+   */
+  restoreAdmission?: RestoreAdmission;
   drain?: (sandbox: SandboxEnvironment) => Promise<boolean>;
   onOperation?: (event: SandboxEvent) => void;
   /** The recovery point is empty if the selected snapshot has no usable timestamp. */
@@ -123,6 +147,7 @@ const SLEEPING_ANNOTATION = 'getenergy.com/sleeping-ms';
 const ACQUIRED_PATH = '/metadata/annotations/getenergy.com~1acquired-ms';
 const SLEEPING_PATH = '/metadata/annotations/getenergy.com~1sleeping-ms';
 const RESTORED_ANNOTATION = 'getenergy.com/restore-verified';
+const RESTORED_PATH = '/metadata/annotations/getenergy.com~1restore-verified';
 const RESTORE_ANNOTATION = 'podsnapshot.gke.io/ps-name';
 // A pod started from another sandbox's snapshot holds that sandbox's id file until it is checked.
 const FORK_SOURCE_ANNOTATION = 'getenergy.com/forked-from';
@@ -185,8 +210,11 @@ const SANDBOX_ID_FILE = '/var/tmp/.energy-sandbox-id';
 const BOOT_LOG = '/var/tmp/.energy-boot.log';
 
 const START_SECONDS = 300;
-const SNAPSHOT_SECONDS = 300;
-const SLEEP_ABANDONED_MS = SNAPSHOT_SECONDS * 1000 + 60_000;
+// GKE takes about seven minutes to write a sandbox whose 20 GiB disk is nearly full.
+const SNAPSHOT_SECONDS = 900;
+const SNAPSHOT_ABANDONED_MS = SNAPSHOT_SECONDS * 1000 + 60_000;
+// How long a mark alone holds a pod. A snapshot being written holds it for as long as that takes.
+const SLEEP_ABANDONED_MS = 6 * 60_000;
 const RESTORE_CHECKS = 25;
 const RESTORE_CHECK_MS = 100;
 
@@ -356,6 +384,8 @@ export type SandboxRecord = {
   snapshots: string[];
   /** When the newest snapshot was taken. */
   sleptMs: number | null;
+  /** The snapshot GKE is writing of the pod, which is frozen until it is stored. */
+  writing?: { name: string; creationTimestamp: string };
 };
 
 type ForkSource = { name: string; sourceId: string };
@@ -363,6 +393,12 @@ const withoutPoolLabels = ({ [POOL_LABEL]: _, [TEMPLATE_LABEL]: __, ...labels }:
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const ready = (conditions: { type: string; status: string }[]) =>
   conditions.some(({ type, status }) => type === 'Ready' && status === 'True');
+// GKE freezes a pod until its snapshot is stored, whether or not the process that asked for the
+// snapshot is still there. One that is being deleted is not ready either, but was stored.
+const beingWritten = ({ metadata, status: { conditions } }: z.infer<typeof SnapshotSchema>) =>
+  !ready(conditions) &&
+  !conditions.some(({ type, status }) => type === 'StorageReplicated' && status === 'True') &&
+  Date.now() - Date.parse(metadata.creationTimestamp) < SNAPSHOT_ABANDONED_MS;
 export const terminating = (pod: Pod) => !!pod.metadata.deletionTimestamp;
 // A sleep or a checkpoint is working on the pod. One that has not finished by now was abandoned.
 const snapshotting = (pod: Pod) =>
@@ -370,8 +406,8 @@ const snapshotting = (pod: Pod) =>
 const sleeping = (pod: Pod) => terminating(pod) || snapshotting(pod);
 // A sleep or a checkpoint still holds the pod, and will either delete it or free it.
 const held = (pod: Pod) => !terminating(pod) && snapshotting(pod);
-export const sandboxState = ({ pod }: SandboxRecord) =>
-  pod?.status.phase === 'Running' && !sleeping(pod) ? 'started' : 'stopped';
+export const sandboxState = ({ pod, writing }: SandboxRecord) =>
+  pod?.status.phase === 'Running' && !sleeping(pod) && !writing ? 'started' : 'stopped';
 // Orders a sandbox's pods so that the one to use comes first: not shutting down, then oldest.
 const oldestLiveFirst = (left: Pod, right: Pod) =>
   Number(terminating(left)) - Number(terminating(right)) ||
@@ -975,8 +1011,8 @@ export class GkeSandboxes {
     // All at once: a sleep waits on its snapshot, and one request sweeps the whole cluster, so
     // sleeping in turn reaches only the first few of many idle sandboxes before its deadline.
     await Promise.all(
-      sandboxes.map(async ({ pod }) => {
-        if (!pod || sleeping(pod) || pod.status.phase !== 'Running') return;
+      sandboxes.map(async ({ pod, writing }) => {
+        if (!pod || writing || sleeping(pod) || pod.status.phase !== 'Running') return;
         if (Number(pod.metadata.annotations[ACQUIRED_ANNOTATION]) > idleBefore) return;
         if ((renewed.get(pod.metadata.name) ?? 0) > idleBefore) return;
         // One sandbox that cannot sleep must not keep the rest awake; the next sweep retries it.
@@ -1110,9 +1146,20 @@ export class GkeSandboxes {
       );
     for (const pod of await Promise.all(unlabelled.map((lease) => this.claimedPod(lease))))
       if (pod && POOL_LABEL in pod.metadata.labels) sandbox(pod.metadata).pod = pod;
-    for (const snapshot of listOf(SnapshotSchema)
-      .parse(snapshots)
-      .items.filter(({ status }) => ready(status.conditions))
+    const taken = listOf(SnapshotSchema).parse(snapshots).items;
+    for (const snapshot of taken) {
+      const found = sandboxes.get(snapshot.metadata.labels[SANDBOX_LABEL]!);
+      // A snapshot older than the pod is of the sandbox's previous one.
+      if (
+        found?.pod?.status.phase === 'Running' &&
+        !terminating(found.pod) &&
+        snapshot.metadata.creationTimestamp >= found.pod.metadata.creationTimestamp &&
+        beingWritten(snapshot)
+      )
+        found.writing = snapshot.metadata;
+    }
+    for (const snapshot of taken
+      .filter(({ status }) => ready(status.conditions))
       .sort((left, right) =>
         right.metadata.creationTimestamp.localeCompare(left.metadata.creationTimestamp),
       )) {
@@ -1269,6 +1316,15 @@ export class GkeSandboxes {
     return running;
   }
 
+  /** The pod with its sandbox's labels, which one a pool handed out moments ago may still lack. */
+  private async labelled(pod: Pod) {
+    if (!(POOL_LABEL in pod.metadata.labels)) return pod;
+    await this.adopt(pod.metadata.name, pod.metadata.labels);
+    return PodSchema.parse(
+      await this.kubernetes.request('GET', `${this.pods}/${pod.metadata.name}`),
+    );
+  }
+
   /** Runs a command in a pod, through its command server if it has one. */
   private runIn(pod: Pod, command: string[], stdin: Uint8Array, timeoutSeconds: number) {
     const address = this.commandAddress(pod);
@@ -1297,16 +1353,28 @@ export class GkeSandboxes {
     // A sleep ends with the pod shutting down, and a checkpoint with the pod free again. One that
     // was abandoned ends when its mark expires, so the wait lasts until then and needs no deadline
     // of its own: a shorter one would fail the dispatch moments before the pod is usable.
-    while (pod && held(pod)) {
-      await this.kubernetes.watch(
-        this.pods,
-        pod.metadata.name,
-        (found) => (found && held(PodSchema.parse(found)) ? undefined : true),
-        Number(pod.metadata.annotations[SLEEPING_ANNOTATION]) + SLEEP_ABANDONED_MS,
-        signal,
-      );
+    // The mark can end before the snapshot does; the pod then stays frozen until it is stored.
+    let writing = sandbox.writing;
+    while (pod && (held(pod) || writing)) {
+      if (held(pod))
+        await this.kubernetes.watch(
+          this.pods,
+          pod.metadata.name,
+          (found) => (found && held(PodSchema.parse(found)) ? undefined : true),
+          Number(pod.metadata.annotations[SLEEPING_ANNOTATION]) + SLEEP_ABANDONED_MS,
+          signal,
+        );
+      else if (writing)
+        await this.kubernetes.watch(
+          this.snapshotsPath,
+          writing.name,
+          (found) => (found && beingWritten(SnapshotSchema.parse(found)) ? undefined : true),
+          Date.parse(writing.creationTimestamp) + SNAPSHOT_ABANDONED_MS,
+          signal,
+        );
       const [current] = await this.list({ [SANDBOX_LABEL]: id });
       pod = current?.pod ?? null;
+      writing = current?.writing;
       snapshot = current?.snapshots[0] ?? base?.name;
       if (current) sandbox.labels = current.labels;
     }
@@ -1367,13 +1435,12 @@ export class GkeSandboxes {
         }
       }
       try {
+        const manifest = this.manifest(sandbox, name, snapshot, {
+          boot: true,
+          forkedFrom: forked ? base?.sourceId : undefined,
+        });
         pod = PodSchema.parse(
-          await this.createPod(
-            this.manifest(sandbox, name, snapshot, {
-              boot: true,
-              forkedFrom: forked ? base?.sourceId : undefined,
-            }),
-          ),
+          await this.createPod(snapshot ? await this.gated(manifest, snapshot, signal) : manifest),
         );
         created = true;
         // The record of its id now goes with the pod.
@@ -1408,6 +1475,11 @@ export class GkeSandboxes {
     const createdAt = Date.now();
     try {
       if (starting(pod)) {
+        let deadline = startedAt + START_SECONDS * 1000;
+        if (pod.metadata.annotations[RESTORE_ANNOTATION] && this.options.restoreAdmission) {
+          await this.options.restoreAdmission.wait(pod.metadata, signal);
+          deadline = Date.now() + START_SECONDS * 1000;
+        }
         // The pod as it is once it has started or can no longer start, or null once it is gone.
         const started = await this.kubernetes.watch(
           this.pods,
@@ -1416,7 +1488,7 @@ export class GkeSandboxes {
             const current = found ? PodSchema.parse(found) : null;
             return current && starting(current) ? undefined : current;
           },
-          startedAt + START_SECONDS * 1000,
+          deadline,
           signal,
         );
         if (started === undefined) throw new Error(`Sandbox ${id} did not finish starting.`);
@@ -1475,15 +1547,38 @@ export class GkeSandboxes {
     for (let attempt = 0; attempt < RESTORE_CHECKS; attempt++) {
       const { exitCode } = await this.runIn(pod, execCommand(30), check, 30);
       if (exitCode === 0) {
-        await this.kubernetes.request('PATCH', path, {
-          metadata: { annotations: { [RESTORED_ANNOTATION]: 'true' } },
-        });
+        await this.markRestored(pod, id);
         return;
       }
       await new Promise((resolve) => setTimeout(resolve, RESTORE_CHECK_MS));
     }
     await this.kubernetes.request('DELETE', `${this.pods}/${pod.metadata.name}`);
     throw new Error(`Sandbox ${id} was not restored from its snapshot.`);
+  }
+
+  private async markRestored(pod: Pod, id: string) {
+    const path = `${this.pods}/${pod.metadata.name}`;
+    const { uid, labels } = pod.metadata;
+    const gate = this.options.restoreAdmission?.gate;
+    if (!gate || labels[gate] !== 'restoring') {
+      await this.kubernetes.request('PATCH', path, {
+        metadata: { uid, annotations: { [RESTORED_ANNOTATION]: 'true' } },
+      });
+      return;
+    }
+    // Two callers can verify the same pod. The slower one must not clear the label again: by then
+    // it may reserve the pod's place for a snapshot.
+    const marked = await this.claim(pod, [
+      { op: 'test', path: '/metadata/uid', value: uid },
+      { op: 'test', path: labelPath(gate), value: 'restoring' },
+      { op: 'add', path: RESTORED_PATH, value: 'true' },
+      { op: 'remove', path: labelPath(gate) },
+    ]);
+    if (marked) return;
+    const found = await this.kubernetes.request('GET', path);
+    const current = found ? PodSchema.parse(found) : null;
+    if (current?.metadata.uid !== uid || !current.metadata.annotations[RESTORED_ANNOTATION])
+      throw new Error(`Sandbox ${id} lost its restore reservation.`);
   }
 
   /** Where the pod's command server is, or null for a pod that is reached through the API. */
@@ -1494,6 +1589,28 @@ export class GkeSandboxes {
     return this.options.directCommands && token && port && pod.status.podIP
       ? { host: pod.status.podIP, port, token }
       : null;
+  }
+
+  /** Holds a restoring pod back from the scheduler until `restoreAdmission` lets it start. */
+  private async gated(
+    manifest: ReturnType<GkeSandboxes['manifest']>,
+    snapshot: string,
+    signal: AbortSignal,
+  ) {
+    const admission = this.options.restoreAdmission;
+    if (!admission) return manifest;
+    const annotations = await admission.annotations(snapshot, signal);
+    signal.throwIfAborted();
+    const { metadata, spec } = manifest;
+    return {
+      ...manifest,
+      metadata: {
+        ...metadata,
+        labels: { ...metadata.labels, [admission.gate]: 'restoring' },
+        annotations: { ...metadata.annotations, ...annotations },
+      },
+      spec: { ...spec, schedulingGates: [{ name: admission.gate }] },
+    };
   }
 
   /** Creates a pod, after the command server it mounts, once per process. */
@@ -1642,7 +1759,13 @@ export class GkeSandboxes {
   // A dispatch and the sweep both claim a pod by patching it on the condition that the other's
   // annotation is unchanged since they read it. The pod's resource version cannot serve: the
   // kubelet's status updates change it all the time.
-  private claim(pod: Pod, patch: { op: 'test' | 'replace'; path: string; value: string }[]) {
+  private claim(
+    pod: Pod,
+    patch: (
+      | { op: 'test' | 'replace' | 'add'; path: string; value: string }
+      | { op: 'remove'; path: string }
+    )[],
+  ) {
     return this.kubernetes.request('PATCH', `${this.pods}/${pod.metadata.name}`, patch).then(
       (result) => result !== null,
       (error) => {
@@ -1719,7 +1842,15 @@ export class GkeSandboxes {
       if (!now && Date.now() - renewed < this.idleTimeoutMs) throw new SandboxInUseError(name);
       if (this.options.drain && !(await this.options.drain(this.environment(name, 'started'))))
         throw new SandboxInUseError(name);
+      // Labelling a pod also records it as acquired, which must not look like a dispatch below.
+      pod = await this.labelled(pod);
       const snapshot = await this.takeSnapshot(pod);
+      // The snapshot may have outlasted the mark, and a dispatch taken the pod once it was stored.
+      const reclaimed = await this.claim(pod, [
+        { op: 'test', path: ACQUIRED_PATH, value: pod.metadata.annotations[ACQUIRED_ANNOTATION]! },
+        { op: 'replace', path: SLEEPING_PATH, value: String(Date.now()) },
+      ]);
+      if (!reclaimed) throw new SandboxInUseError(name);
       await this.kubernetes.request('DELETE', path, {
         preconditions: { uid: pod.metadata.uid },
       });
@@ -1738,9 +1869,9 @@ export class GkeSandboxes {
 
   // A snapshot deletes its trigger when it ends, but a process that dies mid-snapshot leaves it.
   // GKE takes one snapshot of a pod at a time, so a trigger left in progress blocks every later
-  // snapshot of that pod. No snapshot still waits on a trigger past twice its deadline.
+  // snapshot of that pod. No snapshot still waits on a trigger past its deadline.
   private async dropStaleTriggers() {
-    const staleBefore = Date.now() - 2 * SNAPSHOT_SECONDS * 1000;
+    const staleBefore = Date.now() - SNAPSHOT_ABANDONED_MS;
     const { items } = listOf(z.object({ metadata: MetadataSchema })).parse(
       await this.kubernetes.request('GET', `${this.triggers}?labelSelector=${this.selector({})}`),
     );
@@ -1777,19 +1908,20 @@ export class GkeSandboxes {
 
   private async takeSnapshot(pod: Pod) {
     // GKE copies the pod's labels onto the snapshot, and a sleeping sandbox is found by them.
-    if (POOL_LABEL in pod.metadata.labels) {
-      await this.adopt(pod.metadata.name, pod.metadata.labels);
-      pod = {
-        ...pod,
-        metadata: { ...pod.metadata, labels: withoutPoolLabels(pod.metadata.labels) },
-      };
-    }
+    pod = await this.labelled(pod);
     // An interrupted wake can leave a running pod whose files nobody has verified.
     if (
       pod.metadata.annotations[RESTORE_ANNOTATION] &&
       !pod.metadata.annotations[RESTORED_ANNOTATION]
     )
       await this.confirmRestored(pod, pod.metadata.labels[SANDBOX_LABEL]!);
+    const admission = this.options.restoreAdmission;
+    return admission
+      ? admission.withSnapshot(pod.metadata, () => this.writeSnapshot(pod))
+      : this.writeSnapshot(pod);
+  }
+
+  private async writeSnapshot(pod: Pod) {
     const trigger = `${pod.metadata.name}-${Date.now()}`;
     const labels = pod.metadata.labels;
     await this.kubernetes.request('POST', this.triggers, {

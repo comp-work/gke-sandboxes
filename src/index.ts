@@ -217,6 +217,9 @@ const SNAPSHOT_ABANDONED_MS = SNAPSHOT_SECONDS * 1000 + 60_000;
 const SLEEP_ABANDONED_MS = 6 * 60_000;
 const RESTORE_CHECKS = 25;
 const RESTORE_CHECK_MS = 100;
+// How much longer a check may run in the sandbox than the client waits for it. A check ended in the
+// sandbox would look as if the files were missing.
+const RESTORE_CHECK_GRACE_SECONDS = 5;
 
 // Model commands leave orphans behind; the pod's first process reaps them.
 const POD_LOOP = 'trap "exit 0" TERM; while :; do sleep 3600 & wait $!; done';
@@ -300,6 +303,17 @@ const execCommand = (timeoutSeconds: number) => [
   'gke-sandboxes-exec',
   String(timeoutSeconds),
 ];
+
+/** Waits for `work`, or stops waiting once `signal` aborts. The work itself carries on. */
+const unlessAborted = async <T>(work: Promise<T>, signal: AbortSignal) => {
+  const aborted = Promise.withResolvers<never>();
+  const abort = () => aborted.reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  if (signal.aborted) abort();
+  return Promise.race([work, aborted.promise]).finally(() =>
+    signal.removeEventListener('abort', abort),
+  );
+};
 
 const MetadataSchema = z.object({
   name: z.string(),
@@ -1500,7 +1514,7 @@ export class GkeSandboxes {
         pod.metadata.annotations[RESTORE_ANNOTATION] &&
         !pod.metadata.annotations[RESTORED_ANNOTATION]
       )
-        await this.confirmRestored(pod, id);
+        await unlessAborted(this.confirmRestored(pod, id, START_SECONDS), signal);
     } catch (error) {
       if (operation) this.report(operation, sandbox.labels, pod, createdAt, error, signal);
       throw error;
@@ -1533,7 +1547,8 @@ export class GkeSandboxes {
 
   // GKE starts a pod empty when it cannot restore the requested snapshot. Using that pod would
   // replace saved files with an empty filesystem. Keep the snapshot for the next wake.
-  private async confirmRestored(pod: Pod, id: string) {
+  // A check that gets no answer in `timeoutSeconds` shows nothing about the files, so the pod stays.
+  private async confirmRestored(pod: Pod, id: string, timeoutSeconds: number) {
     const path = `${this.pods}/${pod.metadata.name}`;
     const file = quote(SANDBOX_ID_FILE);
     // A pod started from another sandbox's snapshot holds that sandbox's id until it is checked.
@@ -1543,9 +1558,15 @@ export class GkeSandboxes {
         source ? ` || { [ "$found" = ${quote(source)} ] && printf %s ${quote(id)} > ${file}; }` : ''
       }`,
     );
-    // GKE fills in the files as the container starts, so the first looks can come too early.
+    // GKE fills in the files as the container starts, so the first looks can come too early, and
+    // one that reads a file GKE is still loading hangs until it is there.
     for (let attempt = 0; attempt < RESTORE_CHECKS; attempt++) {
-      const { exitCode } = await this.runIn(pod, execCommand(30), check, 30);
+      const { exitCode } = await this.runIn(
+        pod,
+        execCommand(timeoutSeconds + RESTORE_CHECK_GRACE_SECONDS),
+        check,
+        timeoutSeconds,
+      );
       if (exitCode === 0) {
         await this.markRestored(pod, id);
         return;
@@ -1914,7 +1935,7 @@ export class GkeSandboxes {
       pod.metadata.annotations[RESTORE_ANNOTATION] &&
       !pod.metadata.annotations[RESTORED_ANNOTATION]
     )
-      await this.confirmRestored(pod, pod.metadata.labels[SANDBOX_LABEL]!);
+      await this.confirmRestored(pod, pod.metadata.labels[SANDBOX_LABEL]!, 30);
     const admission = this.options.restoreAdmission;
     return admission
       ? admission.withSnapshot(pod.metadata, () => this.writeSnapshot(pod))

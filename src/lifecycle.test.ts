@@ -554,6 +554,68 @@ test('refuses a woken pod that GKE started without its snapshot', async () => {
   expect(kinds.podsnapshots!.size).toBe(1);
 }, 15_000);
 
+// GKE can start a container before its files are back. A command that reads them then hangs until
+// they are, or until the sandbox or the client ends it, whichever has the shorter limit.
+const restoringFor =
+  (seconds: number, exec: KubernetesApi['exec']): KubernetesApi['exec'] =>
+  async (...call) => {
+    const [, command, stdin, timeoutSeconds] = call;
+    if (!new TextDecoder().decode(stdin).startsWith('found=')) return exec(...call);
+    const sandboxLimit = Number(command.at(-1));
+    if (seconds < Math.min(sandboxLimit, timeoutSeconds)) return exec(...call);
+    if (sandboxLimit <= timeoutSeconds) return { exitCode: 143, output: '', truncated: false };
+    throw new Error(`Sandbox command timed out after ${timeoutSeconds} seconds.`);
+  };
+
+test('a wake waits for files that GKE takes longer than usual to restore', async () => {
+  const { backend, exec, sleep } = cluster({ drainStatus: 0, restores: true });
+  const sandboxes = backend({ exec: restoringFor(37, exec) });
+  await sandboxes.acquire(ID, signal);
+  await sleep(ID);
+
+  await sandboxes.acquire(ID, signal);
+  expect(await stateOf(sandboxes)).toBe('started');
+}, 15_000);
+
+test('a wake whose files never come back fails without deleting the pod', async () => {
+  const { backend, exec, kinds, sleep } = cluster({ drainStatus: 0, restores: true });
+  const sandboxes = backend({ exec: restoringFor(Infinity, exec) });
+  await sandboxes.acquire(ID, signal);
+  await sleep(ID);
+
+  await expect(sandboxes.acquire(ID, signal)).rejects.toThrow('timed out');
+  // Nothing showed that the files are missing, so the next caller can look again.
+  expect(kinds.pods!.size).toBe(1);
+}, 15_000);
+
+test('a caller can give up while a woken pod is still being checked', async () => {
+  const { backend, exec, kinds, sleep } = cluster({ drainStatus: 0, restores: true });
+  const checking = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const sandboxes = backend({
+    exec: async (...call) => {
+      if (new TextDecoder().decode(call[2]).startsWith('found=')) {
+        checking.resolve();
+        await answer.promise;
+      }
+      return exec(...call);
+    },
+  });
+  await sandboxes.acquire(ID, signal);
+  await sleep(ID);
+
+  const caller = new AbortController();
+  const waking = sandboxes.acquire(ID, caller.signal);
+  await checking.promise;
+  caller.abort(new Error('gave up'));
+  // Awaited directly: `rejects` would block the test's own time limit if this never settled.
+  expect(await waking.catch(String)).toBe('Error: gave up');
+  expect(kinds.pods!.size).toBe(1);
+
+  answer.resolve();
+  await sandboxes.acquire(ID, signal);
+}, 5_000);
+
 test('a wake does not wait for the slept pod to finish shutting down', async () => {
   const { sandboxes, kinds, filesOf, sleep, linger } = cluster({
     drainStatus: 0,

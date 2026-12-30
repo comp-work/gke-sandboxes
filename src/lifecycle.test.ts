@@ -200,10 +200,7 @@ const cluster = (
               field: 'resourceVersion',
             };
           if (path === '/metadata/uid')
-            return {
-              values: { uid: resource.metadata.uid } as Record<string, string>,
-              field: 'uid',
-            };
+            return { values: { uid: resource.metadata.uid } as Record<string, string>, field: 'uid' };
           const [, , group, field] = path.split('/');
           const values = resource.metadata[group as 'labels' | 'annotations'];
           return { values, field: field!.replaceAll('~1', '/').replaceAll('~0', '~') };

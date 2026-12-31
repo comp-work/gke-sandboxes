@@ -557,6 +557,9 @@ export class GkeSandboxes {
         sleptMs: null,
       };
       const startState = existing ? sandboxState(existing) : 'missing';
+      // A sleep that sees this leaves the pod to its caller, who would otherwise have to load the
+      // files again from the snapshot that the sleep has just written.
+      if (existing?.pod && (held(existing.pod) || existing.writing)) await this.renew(existing.pod);
       const { pod, fresh } = await this.start(
         record,
         signal,
@@ -1808,8 +1811,10 @@ export class GkeSandboxes {
   /** Reports that the sandbox is in use, which restarts its idle period. */
   private async touch(sandboxId: string) {
     const pod = await this.livePod(sandboxId);
-    if (!pod) return;
-    const { name, uid } = pod.metadata;
+    if (pod) await this.renew(pod);
+  }
+
+  private async renew({ metadata: { name, uid } }: Pod) {
     // Kubernetes reads this time only with six decimals.
     const spec = { renewTime: new Date().toISOString().replace('Z', '000Z') };
     if (await this.kubernetes.request('PATCH', `${this.leases}/${name}`, { spec })) return;
@@ -1855,17 +1860,19 @@ export class GkeSandboxes {
     ]);
     if (!claimed) throw new SandboxInUseError(name);
     const startedAt = Date.now();
+    const lastRenewed = async () =>
+      renewedMs(await this.kubernetes.request('GET', `${this.leases}/${pod.metadata.name}`));
     try {
       // Read after the claim, so a report of use made while the sweep was deciding still counts.
-      const renewed = renewedMs(
-        await this.kubernetes.request('GET', `${this.leases}/${pod.metadata.name}`),
-      );
+      const renewed = await lastRenewed();
       if (!now && Date.now() - renewed < this.idleTimeoutMs) throw new SandboxInUseError(name);
       if (this.options.drain && !(await this.options.drain(this.environment(name, 'started'))))
         throw new SandboxInUseError(name);
       // Labelling a pod also records it as acquired, which must not look like a dispatch below.
       pod = await this.labelled(pod);
-      const snapshot = await this.takeSnapshot(pod);
+      // The older snapshots go also when the sleep ends here, or each one that does would add another.
+      await this.dropOlderSnapshots(name, await this.takeSnapshot(pod));
+      if (!now && (await lastRenewed()) !== renewed) throw new SandboxInUseError(name);
       // The snapshot may have outlasted the mark, and a dispatch taken the pod once it was stored.
       const reclaimed = await this.claim(pod, [
         { op: 'test', path: ACQUIRED_PATH, value: pod.metadata.annotations[ACQUIRED_ANNOTATION]! },
@@ -1875,7 +1882,6 @@ export class GkeSandboxes {
       await this.kubernetes.request('DELETE', path, {
         preconditions: { uid: pod.metadata.uid },
       });
-      await this.dropOlderSnapshots(name, snapshot);
       this.report('sleep', pod.metadata.labels, pod, startedAt, null);
     } catch (error) {
       // A service that still has work declined; that is no failed sleep.

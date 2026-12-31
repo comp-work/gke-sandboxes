@@ -874,6 +874,57 @@ test('a snapshot that GKE never finishes does not hold its sandbox forever', asy
   expect(pod(ID).metadata.name).toBe(podName);
 });
 
+// A sleep whose snapshot is being written while a caller acquires the sandbox.
+const acquiredMidSleep = async (now: boolean) => {
+  const fake = cluster({ drainStatus: 0, restores: true });
+  const events: string[] = [];
+  const sandboxes = fake.backend(undefined, {
+    onOperation: ({ operation, outcome }) => events.push(`${operation} ${outcome}`),
+  });
+  await sandboxes.acquire(ID, signal);
+  await sandboxes.checkpoint(ID);
+  const [older] = [...fake.kinds.podsnapshots!.keys()];
+  const { name } = fake.pod(ID).metadata;
+  fake.slowly();
+  fake.age(ID);
+  const opened = fake.counts.watches;
+  const sleeping = now ? sandboxes.sleep(ID, { now }) : sandboxes.sleepUnused();
+  const slept = sleeping.then(
+    () => null,
+    (error: unknown) => error,
+  );
+  await fake.watching(opened + 1);
+  const acquiring = sandboxes.acquire(ID, signal);
+  await fake.watching(opened + 2);
+  const snapshot = [...fake.kinds.podsnapshots!.values()].find(
+    ({ metadata }) => metadata.name !== older,
+  )!;
+  fake.change(snapshot, stored(snapshot.metadata.name));
+  fake.change([...fake.kinds.podsnapshotmanualtriggers!.values()][0]!, {
+    snapshotCreated: { name: snapshot.metadata.name },
+  });
+  const error = await slept;
+  return { ...fake, acquiring, error, events, podName: name, snapshot };
+};
+
+test('a sleep leaves the pod to a caller that waits for it', async () => {
+  const { acquiring, error, events, kinds, pod, podName, snapshot } = await acquiredMidSleep(false);
+  expect((await acquiring).podName).toBe(podName);
+  expect(pod(ID).metadata.annotations['getenergy.com/sleeping-ms']).toBe('0');
+  // The snapshot is a good one, so it replaces the older ones as after any sleep.
+  expect([...kinds.podsnapshots!.keys()]).toEqual([snapshot.metadata.name]);
+  expect(error).toBeNull();
+  expect(events).toEqual(['create succeeded', 'checkpoint succeeded']);
+}, 5_000);
+
+test('a pause ends the pod also when a caller waits for it', async () => {
+  const { acquiring, change, error, pod, podName } = await acquiredMidSleep(true);
+  expect(error).toBeNull();
+  while (!pod(ID)) await Bun.sleep(1);
+  change(pod(ID), running());
+  expect((await acquiring).podName).not.toBe(podName);
+}, 5_000);
+
 test('a sleep does not delete a pod that a caller took over', async () => {
   const { sandboxes, kinds, pod, change, watching, slowly, age } = cluster({
     drainStatus: 0,
@@ -1226,7 +1277,8 @@ test('a sleep waits for GKE to name the snapshot and then to store it', async ()
   await sleeping;
   expect(kinds.pods!.size).toBe(0);
   expect(await stateOf(sandboxes)).toBe('stopped');
-  expect(counts).toEqual({ reads: 0, watches: 2 });
+  // The one read is whether a caller waits for the pod.
+  expect(counts).toEqual({ reads: 1, watches: 2 });
 });
 
 test('a snapshot that GKE could not take leaves the sandbox running', async () => {

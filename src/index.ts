@@ -1494,33 +1494,44 @@ export class GkeSandboxes {
           await this.options.restoreAdmission.wait(pod.metadata, signal);
           deadline = Date.now() + START_SECONDS * 1000;
         }
-        // The pod as it is once it has started or can no longer start, or null once it is gone.
-        const started = await this.kubernetes.watch(
-          this.pods,
-          pod.metadata.name,
-          (found) => {
-            const current = found ? PodSchema.parse(found) : null;
-            return current && starting(current) ? undefined : current;
-          },
-          deadline,
-          signal,
-        );
-        if (started === undefined) throw new Error(`Sandbox ${id} did not finish starting.`);
-        pod = started;
-      }
-      if (pod?.status.phase !== 'Running') throw new Error(`Sandbox ${id} failed to start.`);
-      // A second caller can see a restored pod before its creator has checked the files.
-      if (
-        pod.metadata.annotations[RESTORE_ANNOTATION] &&
-        !pod.metadata.annotations[RESTORED_ANNOTATION]
-      )
-        await unlessAborted(this.confirmRestored(pod, id, START_SECONDS), signal);
+        pod = await unlessAborted(this.started(pod, id, deadline, signal), signal);
+      } else await unlessAborted(this.verified(pod, id), signal);
     } catch (error) {
       if (operation) this.report(operation, sandbox.labels, pod, createdAt, error, signal);
       throw error;
     }
     if (operation) this.report(operation, sandbox.labels, pod, createdAt, null);
     return { pod, fresh: created };
+  }
+
+  // The pod once it runs and holds its files. For a pod that wakes from a snapshot this carries on
+  // after its caller gives up: the pod starts all the same, and only the check of its files ends
+  // the place that `restoreAdmission` reserved for it.
+  private async started(pod: Pod, id: string, deadline: number, signal: AbortSignal) {
+    // The pod as it is once it has started or can no longer start, or null once it is gone.
+    const started = await this.kubernetes.watch(
+      this.pods,
+      pod.metadata.name,
+      (found) => {
+        const current = found ? PodSchema.parse(found) : null;
+        return current && starting(current) ? undefined : current;
+      },
+      deadline,
+      pod.metadata.annotations[RESTORE_ANNOTATION] ? null : signal,
+    );
+    if (started === undefined) throw new Error(`Sandbox ${id} did not finish starting.`);
+    return this.verified(started, id);
+  }
+
+  private async verified(pod: Pod | null, id: string) {
+    if (pod?.status.phase !== 'Running') throw new Error(`Sandbox ${id} failed to start.`);
+    // A second caller can see a restored pod before its creator has checked the files.
+    if (
+      pod.metadata.annotations[RESTORE_ANNOTATION] &&
+      !pod.metadata.annotations[RESTORED_ANNOTATION]
+    )
+      await this.confirmRestored(pod, id, START_SECONDS);
+    return pod;
   }
 
   private report(

@@ -950,6 +950,31 @@ test('restore admission holds back a waking pod until it is let in, and never a 
   expect(pod(ID).metadata.labels).not.toHaveProperty(GATE);
 });
 
+test('a wake whose caller gives up still ends its reservation', async () => {
+  const { backend, pod, sleep, slowly, change, watching, counts } = cluster({
+    drainStatus: 0,
+    restores: true,
+  });
+  const sandboxes = backend(undefined, { restoreAdmission: admitting() });
+  await sandboxes.acquire(ID, signal);
+  await sleep(ID);
+  slowly();
+  const caller = new AbortController();
+  const opened = counts.watches;
+  const waking = sandboxes.acquire(ID, caller.signal);
+  await watching(opened + 1);
+  caller.abort(new Error('gave up'));
+  expect(await waking.catch(String)).toBe('Error: gave up');
+  expect(pod(ID).metadata.labels[GATE]).toBe('restoring');
+
+  // The pod starts with nobody waiting for it.
+  change(pod(ID), running());
+  const deadline = Date.now() + 1_000;
+  while (pod(ID).metadata.labels[GATE] && Date.now() < deadline) await Bun.sleep(1);
+  expect(pod(ID).metadata.labels[GATE]).toBeUndefined();
+  expect(pod(ID).metadata.annotations['getenergy.com/restore-verified']).toBe('true');
+}, 5_000);
+
 test('a second check of a restored pod leaves a later reservation alone', async () => {
   const { backend, exec, pod, sleep } = cluster({ drainStatus: 0, restores: true });
   let checks = 0;
